@@ -1,0 +1,228 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { loadData, saveData } from "@/lib/storage";
+import { createSeedData } from "@/lib/seed";
+import { todayISO, uid } from "@/lib/format";
+import type {
+  AppData,
+  ClientOrder,
+  Payment,
+  ProjectModel,
+  WorkStage,
+} from "@/lib/types";
+
+export type OrderInput = {
+  clientName: string;
+  phone: string;
+  address: string;
+  model: ProjectModel;
+  modelNote?: string;
+  total: number;
+  orderDate: string;
+  finishDate: string;
+  stage: WorkStage;
+  stageNote?: string;
+  initialPayment?: number;
+};
+
+type AppContextValue = {
+  ready: boolean;
+  orders: ClientOrder[];
+  addOrder: (input: OrderInput) => ClientOrder;
+  updateOrder: (id: string, patch: Partial<ClientOrder>) => void;
+  deleteOrder: (id: string) => void;
+  setStage: (id: string, stage: WorkStage, note?: string) => void;
+  addPayment: (orderId: string, amount: number, note?: string, date?: string) => void;
+  removePayment: (orderId: string, paymentId: string) => void;
+  resetDemo: () => void;
+};
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export function AppProvider({ children }: { children: ReactNode }) {
+  // Deterministic seed for SSR + first client paint (avoids empty "loading forever").
+  const [data, setData] = useState<AppData>(() => createSeedData());
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    setData(loadData());
+    setHydrated(true);
+  }, []);
+
+  const persist = useCallback((next: AppData) => {
+    setData(next);
+    saveData(next);
+  }, []);
+
+  const addOrder = useCallback(
+    (input: OrderInput) => {
+      const current = data;
+      const now = new Date().toISOString();
+      const payments: Payment[] =
+        input.initialPayment && input.initialPayment > 0
+          ? [
+              {
+                id: uid("pay"),
+                amount: input.initialPayment,
+                date: input.orderDate || todayISO(),
+                note: "دفعة أولى",
+              },
+            ]
+          : [];
+
+      const order: ClientOrder = {
+        id: uid("ord"),
+        clientName: input.clientName.trim(),
+        phone: input.phone.trim(),
+        address: input.address.trim(),
+        model: input.model,
+        modelNote: input.modelNote?.trim(),
+        total: input.total,
+        orderDate: input.orderDate || todayISO(),
+        finishDate: input.finishDate,
+        stage: input.stage,
+        stageNote: input.stageNote?.trim() ?? "",
+        payments,
+        invoiceNumber: `WSA-${String(current.nextInvoiceSeq).padStart(4, "0")}`,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      persist({
+        orders: [order, ...current.orders],
+        nextInvoiceSeq: current.nextInvoiceSeq + 1,
+      });
+      return order;
+    },
+    [data, persist],
+  );
+
+  const updateOrder = useCallback(
+    (id: string, patch: Partial<ClientOrder>) => {
+      persist({
+        ...data,
+        orders: data.orders.map((o) =>
+          o.id === id ? { ...o, ...patch, updatedAt: new Date().toISOString() } : o,
+        ),
+      });
+    },
+    [data, persist],
+  );
+
+  const deleteOrder = useCallback(
+    (id: string) => {
+      persist({ ...data, orders: data.orders.filter((o) => o.id !== id) });
+    },
+    [data, persist],
+  );
+
+  const setStage = useCallback(
+    (id: string, stage: WorkStage, note?: string) => {
+      persist({
+        ...data,
+        orders: data.orders.map((o) => {
+          if (o.id !== id) return o;
+          const finishDate =
+            stage === "termine" && !o.finishDate ? todayISO() : o.finishDate;
+          return {
+            ...o,
+            stage,
+            stageNote: note ?? o.stageNote,
+            finishDate,
+            updatedAt: new Date().toISOString(),
+          };
+        }),
+      });
+    },
+    [data, persist],
+  );
+
+  const addPayment = useCallback(
+    (orderId: string, amount: number, note = "", date?: string) => {
+      if (amount <= 0) return;
+      const payment: Payment = {
+        id: uid("pay"),
+        amount,
+        date: date || todayISO(),
+        note: note.trim() || "دفعة",
+      };
+      persist({
+        ...data,
+        orders: data.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                payments: [...o.payments, payment],
+                updatedAt: new Date().toISOString(),
+              }
+            : o,
+        ),
+      });
+    },
+    [data, persist],
+  );
+
+  const removePayment = useCallback(
+    (orderId: string, paymentId: string) => {
+      persist({
+        ...data,
+        orders: data.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                payments: o.payments.filter((p) => p.id !== paymentId),
+                updatedAt: new Date().toISOString(),
+              }
+            : o,
+        ),
+      });
+    },
+    [data, persist],
+  );
+
+  const resetDemo = useCallback(() => {
+    persist(createSeedData());
+  }, [persist]);
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      ready: true,
+      orders: data.orders,
+      addOrder,
+      updateOrder,
+      deleteOrder,
+      setStage,
+      addPayment,
+      removePayment,
+      resetDemo,
+    }),
+    [
+      data,
+      hydrated,
+      addOrder,
+      updateOrder,
+      deleteOrder,
+      setStage,
+      addPayment,
+      removePayment,
+      resetDemo,
+    ],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+}
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error("useApp must be used within AppProvider");
+  return ctx;
+}
